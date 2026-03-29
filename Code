@@ -1,0 +1,751 @@
+#include <ESP32Servo.h>
+#include <ESP32PWM.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include "Adafruit_VL53L0X.h"
+#include <math.h>
+
+// ==========================================
+// 1) PIN CONFIG
+// ==========================================
+#define START_SWITCH_PIN 5
+#define LED_RED_PIN      16
+#define LED_GREEN_PIN    17
+#define LED_YELLOW_PIN   18
+#define BUZZER_PIN       19
+
+// XSHUT pins
+#define SHT_LOX1 32
+#define SHT_LOX2 33
+#define SHT_LOX3 26
+
+// Servo pins
+#define SERVO1_PIN 13
+#define SERVO2_PIN 14
+#define SERVO3_PIN 25
+
+// I2C addresses
+#define LOX1_ADDRESS 0x30
+#define LOX2_ADDRESS 0x31
+#define LOX3_ADDRESS 0x32
+
+// ==========================================
+// 2) ANGLE RANGE
+// ==========================================
+const int S1_START_ANGLE = 50;
+const int S1_END_ANGLE   = 130;
+
+const int S2_START_ANGLE = 60;
+const int S2_END_ANGLE   = 100;
+
+const int S3_START_ANGLE = 50;
+const int S3_END_ANGLE   = 130;
+
+// ปรับ offset ตามการติดตั้งจริง
+const float SENSOR1_OFFSET = 30.0;
+const float SENSOR2_OFFSET = 0.0;
+const float SENSOR3_OFFSET = -30.0;
+
+const int SCAN_POINT_COUNT = 91;
+
+// ==========================================
+// 3) GLOBAL OBJECTS / SETTINGS
+// ==========================================
+Adafruit_VL53L0X lox1;
+Adafruit_VL53L0X lox2;
+Adafruit_VL53L0X lox3;
+
+Servo servo1;
+Servo servo2;
+Servo servo3;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+uint16_t dist1[SCAN_POINT_COUNT];
+uint16_t dist2[SCAN_POINT_COUNT];
+uint16_t dist3[SCAN_POINT_COUNT];
+
+const int INVALID_DIST = 9999;
+const int BACKGROUND_DIST = 220;
+
+const int SERVO_SETTLE_DELAY_MS = 180;
+const int POST_MOVE_EXTRA_DELAY_MS = 25;
+const int SENSOR_RETRY_COUNT = 5;
+const int SENSOR_READ_GAP_MS = 8;
+const int STUCK_LIMIT = 35;
+
+// ==========================================
+// 4) FEATURE STRUCT
+// ==========================================
+struct ShapeFeatures {
+  bool valid;
+  float avgSlope;
+  float slopeDiff;
+  float maxDeviation;
+  float curvature;
+  float widthX;
+  float heightY;
+  float aspectRatio;
+};
+
+// ==========================================
+// 5) FUNCTION PROTOTYPES
+// ==========================================
+void beepBuzzer(int times);
+void clearDistanceArrays();
+int mapScanIndexToAngle(int idx, int startAngle, int endAngle);
+void moveServosToScanIndex(int idx);
+void moveServosToStartPosition();
+bool initSingleSensor(Adafruit_VL53L0X &lox, int xshutPin, uint8_t newAddress, const char* name);
+bool initAllSensors();
+void resetSensors();
+bool isValidRange(const VL53L0X_RangingMeasurementData_t &m);
+bool readSingleSensor(Adafruit_VL53L0X &lox, uint16_t &distanceOut);
+void smoothData(uint16_t* data);
+float calculateSlope(float* X, float* Y, int start_idx, int end_idx);
+float calculateCurvature(float* X, float* Y, int pt_count);
+float median3(float a, float b, float c);
+ShapeFeatures extractFeatures(uint16_t* profile, int sensorID, int startAngle, int endAngle);
+String classifyFinalShape(const ShapeFeatures &f1, const ShapeFeatures &f2, const ShapeFeatures &f3);
+void calculateAndDisplayShape();
+void performScanCycle();
+
+// ==========================================
+// 6) HELPER FUNCTIONS
+// ==========================================
+void beepBuzzer(int times) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(120);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(100);
+  }
+}
+
+void clearDistanceArrays() {
+  for (int i = 0; i < SCAN_POINT_COUNT; i++) {
+    dist1[i] = INVALID_DIST;
+    dist2[i] = INVALID_DIST;
+    dist3[i] = INVALID_DIST;
+  }
+}
+
+int mapScanIndexToAngle(int idx, int startAngle, int endAngle) {
+  if (SCAN_POINT_COUNT <= 1) return startAngle;
+
+  long numerator = (long)(endAngle - startAngle) * idx + ((SCAN_POINT_COUNT - 1) / 2);
+  return startAngle + (int)(numerator / (SCAN_POINT_COUNT - 1));
+}
+
+void moveServosToScanIndex(int idx) {
+  int angle1 = mapScanIndexToAngle(idx, S1_START_ANGLE, S1_END_ANGLE);
+  int angle2 = mapScanIndexToAngle(idx, S2_START_ANGLE, S2_END_ANGLE);
+  int angle3 = mapScanIndexToAngle(idx, S3_START_ANGLE, S3_END_ANGLE);
+
+  servo1.write(angle1);
+  servo2.write(angle2);
+  servo3.write(angle3);
+}
+
+void moveServosToStartPosition() {
+  servo1.write(S1_START_ANGLE);
+  servo2.write(S2_START_ANGLE);
+  servo3.write(S3_START_ANGLE);
+}
+
+bool initSingleSensor(Adafruit_VL53L0X &lox, int xshutPin, uint8_t newAddress, const char* name) {
+  digitalWrite(xshutPin, HIGH);
+  delay(300);
+
+  if (!lox.begin(newAddress)) {
+    Serial.print("Error: init failed -> ");
+    Serial.println(name);
+    return false;
+  }
+
+  Serial.print("OK: init success -> ");
+  Serial.print(name);
+  Serial.print(" @ 0x");
+  Serial.println(newAddress, HEX);
+
+  delay(50);
+  return true;
+}
+
+bool initAllSensors() {
+  Serial.println("\n--- Initializing sensors ---");
+
+  pinMode(SHT_LOX1, OUTPUT);
+  pinMode(SHT_LOX2, OUTPUT);
+  pinMode(SHT_LOX3, OUTPUT);
+
+  digitalWrite(SHT_LOX1, LOW);
+  digitalWrite(SHT_LOX2, LOW);
+  digitalWrite(SHT_LOX3, LOW);
+  delay(300);
+
+  bool ok1 = initSingleSensor(lox1, SHT_LOX1, LOX1_ADDRESS, "Sensor 1");
+  bool ok2 = false;
+  bool ok3 = false;
+
+  if (ok1) ok2 = initSingleSensor(lox2, SHT_LOX2, LOX2_ADDRESS, "Sensor 2");
+  if (ok1 && ok2) ok3 = initSingleSensor(lox3, SHT_LOX3, LOX3_ADDRESS, "Sensor 3");
+
+  return ok1 && ok2 && ok3;
+}
+
+void resetSensors() {
+  Serial.println("\n[System] Deep Resetting Sensors and I2C Bus...");
+
+  digitalWrite(LED_RED_PIN, HIGH);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, LOW);
+
+  digitalWrite(SHT_LOX1, LOW);
+  digitalWrite(SHT_LOX2, LOW);
+  digitalWrite(SHT_LOX3, LOW);
+
+  Wire.end();
+  delay(300);
+
+  Wire.begin();
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+  delay(50);
+
+  bool ok = initAllSensors();
+
+  if (ok) {
+    delay(100);
+    VL53L0X_RangingMeasurementData_t tmp;
+    lox1.rangingTest(&tmp, false); delay(10);
+    lox2.rangingTest(&tmp, false); delay(10);
+    lox3.rangingTest(&tmp, false); delay(10);
+    Serial.println("--- All Sensors Online & Stabilized ---");
+  } else {
+    Serial.println("--- CRITICAL ERROR: Sensor Init Failed during Reset ---");
+    digitalWrite(BUZZER_PIN, HIGH); delay(50); digitalWrite(BUZZER_PIN, LOW);
+  }
+
+  digitalWrite(LED_RED_PIN, LOW);
+}
+
+bool isValidRange(const VL53L0X_RangingMeasurementData_t &m) {
+  return (m.RangeStatus != 4 &&
+          m.RangeMilliMeter > 20 &&
+          m.RangeMilliMeter < 1200);
+}
+
+bool readSingleSensor(Adafruit_VL53L0X &lox, uint16_t &distanceOut) {
+  VL53L0X_RangingMeasurementData_t measure;
+  uint16_t goodVals[SENSOR_RETRY_COUNT];
+  int goodCount = 0;
+
+  lox.rangingTest(&measure, false);
+  delay(SENSOR_READ_GAP_MS);
+
+  for (int attempt = 0; attempt < SENSOR_RETRY_COUNT; attempt++) {
+    lox.rangingTest(&measure, false);
+
+    if (isValidRange(measure)) {
+      goodVals[goodCount++] = measure.RangeMilliMeter;
+    }
+
+    delay(SENSOR_READ_GAP_MS);
+  }
+
+  if (goodCount == 0) {
+    distanceOut = INVALID_DIST;
+    return false;
+  }
+
+  for (int i = 0; i < goodCount - 1; i++) {
+    for (int j = i + 1; j < goodCount; j++) {
+      if (goodVals[j] < goodVals[i]) {
+        uint16_t t = goodVals[i];
+        goodVals[i] = goodVals[j];
+        goodVals[j] = t;
+      }
+    }
+  }
+
+  distanceOut = goodVals[goodCount / 2];
+  return true;
+}
+
+void smoothData(uint16_t* data) {
+  uint16_t temp[SCAN_POINT_COUNT];
+
+  temp[0] = data[0];
+  temp[SCAN_POINT_COUNT - 1] = data[SCAN_POINT_COUNT - 1];
+
+  for (int i = 1; i < SCAN_POINT_COUNT - 1; i++) {
+    int a = (data[i - 1] == INVALID_DIST) ? BACKGROUND_DIST : data[i - 1];
+    int b = (data[i]     == INVALID_DIST) ? BACKGROUND_DIST : data[i];
+    int c = (data[i + 1] == INVALID_DIST) ? BACKGROUND_DIST : data[i + 1];
+    temp[i] = (a + b + c) / 3;
+  }
+
+  for (int i = 0; i < SCAN_POINT_COUNT; i++) {
+    data[i] = temp[i];
+  }
+}
+
+float calculateSlope(float* X, float* Y, int start_idx, int end_idx) {
+  int n = end_idx - start_idx + 1;
+  if (n < 2) return 0.0;
+
+  float sum_x = 0.0, sum_y = 0.0, sum_xy = 0.0, sum_xx = 0.0;
+
+  for (int i = start_idx; i <= end_idx; i++) {
+    sum_x += X[i];
+    sum_y += Y[i];
+    sum_xy += X[i] * Y[i];
+    sum_xx += X[i] * X[i];
+  }
+
+  float denominator = (n * sum_xx) - (sum_x * sum_x);
+  if (fabs(denominator) < 0.001) return 5.0;
+
+  float m = ((n * sum_xy) - (sum_x * sum_y)) / denominator;
+  return fabs(m);
+}
+
+float calculateCurvature(float* X, float* Y, int pt_count) {
+  if (pt_count < 3) return 0.0;
+
+  float curvature = 0.0;
+  int usable = 0;
+
+  for (int i = 1; i < pt_count - 1; i++) {
+    float dx1 = X[i] - X[i - 1];
+    float dy1 = Y[i] - Y[i - 1];
+    float dx2 = X[i + 1] - X[i];
+    float dy2 = Y[i + 1] - Y[i];
+
+    float cross = fabs(dx1 * dy2 - dy1 * dx2);
+    curvature += cross;
+    usable++;
+  }
+
+  if (usable == 0) return 0.0;
+  return curvature / usable;
+}
+
+float median3(float a, float b, float c) {
+  if ((a >= b && a <= c) || (a >= c && a <= b)) return a;
+  if ((b >= a && b <= c) || (b >= c && b <= a)) return b;
+  return c;
+}
+
+ShapeFeatures extractFeatures(uint16_t* profile, int sensorID, int startAngle, int endAngle) {
+  ShapeFeatures f;
+  f.valid = false;
+  f.avgSlope = 0;
+  f.slopeDiff = 0;
+  f.maxDeviation = 0;
+  f.curvature = 0;
+  f.widthX = 0;
+  f.heightY = 0;
+  f.aspectRatio = 0;
+
+  int obj_start = -1;
+  int obj_end = -1;
+
+  for (int i = 0; i < SCAN_POINT_COUNT; i++) {
+    if (profile[i] > 0 && profile[i] < BACKGROUND_DIST) {
+      if (obj_start == -1) obj_start = i;
+      obj_end = i;
+    }
+  }
+
+  if (obj_start == -1 || (obj_end - obj_start) < 8) {
+    Serial.printf(">> Sensor %d: None/Too Small\n", sensorID);
+    return f;
+  }
+
+  float X[SCAN_POINT_COUNT];
+  float Y[SCAN_POINT_COUNT];
+  int pt_count = 0;
+
+  float sensorOffset = 0.0;
+  if (sensorID == 1) sensorOffset = SENSOR1_OFFSET;
+  if (sensorID == 2) sensorOffset = SENSOR2_OFFSET;
+  if (sensorID == 3) sensorOffset = SENSOR3_OFFSET;
+
+  for (int i = obj_start; i <= obj_end; i++) {
+    int angle = mapScanIndexToAngle(i, startAngle, endAngle);
+    float rad = (angle + sensorOffset) * (PI / 180.0);
+
+    X[pt_count] = profile[i] * cos(rad);
+    Y[pt_count] = profile[i] * sin(rad);
+    pt_count++;
+  }
+
+  if (pt_count < 10) {
+    Serial.printf(">> Sensor %d: Too few points\n", sensorID);
+    return f;
+  }
+
+  int mid = pt_count / 2;
+
+  float slope1 = calculateSlope(X, Y, 0, mid);
+  float slope2 = calculateSlope(X, Y, mid, pt_count - 1);
+  f.avgSlope = (slope1 + slope2) / 2.0;
+  f.slopeDiff = fabs(slope1 - slope2);
+
+  float dx = X[pt_count - 1] - X[0];
+  float dy = Y[pt_count - 1] - Y[0];
+  float lineLen = sqrt(dx * dx + dy * dy);
+
+  f.maxDeviation = 0.0;
+  if (lineLen > 0.001) {
+    for (int i = 0; i < pt_count; i++) {
+      float dev = fabs(dy * X[i] - dx * Y[i] + X[pt_count - 1] * Y[0] - Y[pt_count - 1] * X[0]) / lineLen;
+      if (dev > f.maxDeviation) f.maxDeviation = dev;
+    }
+  }
+
+  f.curvature = calculateCurvature(X, Y, pt_count);
+
+  float minX = X[0], maxX = X[0];
+  float minY = Y[0], maxY = Y[0];
+  for (int i = 1; i < pt_count; i++) {
+    if (X[i] < minX) minX = X[i];
+    if (X[i] > maxX) maxX = X[i];
+    if (Y[i] < minY) minY = Y[i];
+    if (Y[i] > maxY) maxY = Y[i];
+  }
+
+  f.widthX = maxX - minX;
+  f.heightY = maxY - minY;
+
+  if (f.widthX > 1.0) f.aspectRatio = f.heightY / f.widthX;
+  else f.aspectRatio = 999.0;
+
+  f.valid = true;
+
+  Serial.printf(">> S%d | AvgSlope: %.2f | Diff: %.2f | Dev: %.2f | Curv: %.2f | W: %.2f | H: %.2f | AR: %.2f\n",
+                sensorID, f.avgSlope, f.slopeDiff, f.maxDeviation, f.curvature, f.widthX, f.heightY, f.aspectRatio);
+
+  return f;
+}
+
+String classifyFinalShape(const ShapeFeatures &f1, const ShapeFeatures &f2, const ShapeFeatures &f3) {
+  if (!f1.valid && !f2.valid && !f3.valid) return "None";
+
+  float medCurv = 0.0;
+  float medAR   = 0.0;
+  float medDev  = 0.0;
+
+  if (f1.valid && f2.valid && f3.valid) {
+    medCurv = median3(f1.curvature,    f2.curvature,    f3.curvature);
+    medAR   = median3(f1.aspectRatio,  f2.aspectRatio,  f3.aspectRatio);
+    medDev  = median3(f1.maxDeviation, f2.maxDeviation, f3.maxDeviation);
+
+    Serial.println("--- Median Features ---");
+    Serial.print("MedCurv = "); Serial.println(medCurv);
+    Serial.print("MedAR   = "); Serial.println(medAR);
+    Serial.print("MedDev  = "); Serial.println(medDev);
+  } else {
+    float sumCurv = 0.0, sumAR = 0.0, sumDev = 0.0;
+    int count = 0;
+    ShapeFeatures arr[3] = {f1, f2, f3};
+
+    for (int i = 0; i < 3; i++) {
+      if (arr[i].valid) {
+        sumCurv += arr[i].curvature;
+        sumAR   += arr[i].aspectRatio;
+        sumDev  += arr[i].maxDeviation;
+        count++;
+      }
+    }
+
+    medCurv = sumCurv / count;
+    medAR   = sumAR / count;
+    medDev  = sumDev / count;
+
+    Serial.println("--- Fallback Features ---");
+    Serial.print("AvgCurv = "); Serial.println(medCurv);
+    Serial.print("AvgAR   = "); Serial.println(medAR);
+    Serial.print("AvgDev  = "); Serial.println(medDev);
+  }
+
+  // ใช้ aspect ratio เป็นหลักจากข้อมูลจริงของคุณ
+  if (medAR < 0.48) {
+    return "Triangle";
+  }
+  else if (medAR < 0.90) {
+    return "Square";
+  }
+  else {
+    return "Circle";
+  }
+}
+
+void calculateAndDisplayShape() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Calculating...");
+
+  smoothData(dist1);
+  smoothData(dist2);
+  smoothData(dist3);
+
+  Serial.println("\n--- Shape result ---");
+
+  ShapeFeatures f1 = extractFeatures(dist1, 1, S1_START_ANGLE, S1_END_ANGLE);
+  ShapeFeatures f2 = extractFeatures(dist2, 2, S2_START_ANGLE, S2_END_ANGLE);
+  ShapeFeatures f3 = extractFeatures(dist3, 3, S3_START_ANGLE, S3_END_ANGLE);
+
+  Serial.println("--------------------\n");
+
+  String finalShape = classifyFinalShape(f1, f2, f3);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Shape Detected:");
+  lcd.setCursor(0, 1);
+  lcd.print("> " + finalShape);
+
+  Serial.print("Final Decision: ");
+  Serial.println(finalShape);
+
+  digitalWrite(LED_YELLOW_PIN, LOW);
+  digitalWrite(LED_RED_PIN, LOW);
+  digitalWrite(LED_GREEN_PIN, HIGH);
+
+  if (finalShape != "Unknown" && finalShape != "None") {
+    beepBuzzer(2);
+  } else {
+    beepBuzzer(1);
+  }
+
+  delay(5000);
+}
+
+void performScanCycle() {
+  resetSensors();
+  delay(200);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Scanning...");
+  Serial.println("Start scan");
+
+  clearDistanceArrays();
+
+  bool isStuck = false;
+  int stuck_count1 = 0, stuck_count2 = 0, stuck_count3 = 0;
+  int last_val1 = -1, last_val2 = -1, last_val3 = -1;
+  int current_idx = 0;
+
+  for (int idx = 0; idx < SCAN_POINT_COUNT; idx++) {
+    current_idx = idx;
+
+    moveServosToScanIndex(idx);
+    delay(SERVO_SETTLE_DELAY_MS);
+    delay(POST_MOVE_EXTRA_DELAY_MS);
+
+    if (idx % 5 == 0) {
+      lcd.setCursor(0, 1);
+      lcd.print("Progress: ");
+      lcd.print(map(idx, 0, SCAN_POINT_COUNT - 1, 0, 100));
+      lcd.print("%   ");
+    }
+
+    uint16_t d1, d2, d3;
+    bool ok1 = readSingleSensor(lox1, d1);
+    delay(6);
+    bool ok2 = readSingleSensor(lox2, d2);
+    delay(6);
+    bool ok3 = readSingleSensor(lox3, d3);
+    delay(6);
+
+    dist1[idx] = ok1 ? d1 : INVALID_DIST;
+    dist2[idx] = ok2 ? d2 : INVALID_DIST;
+    dist3[idx] = ok3 ? d3 : INVALID_DIST;
+
+    if (ok1 && last_val1 >= 0 && abs((int)d1 - last_val1) <= 1) stuck_count1++;
+    else stuck_count1 = 0;
+
+    if (ok2 && last_val2 >= 0 && abs((int)d2 - last_val2) <= 1) stuck_count2++;
+    else stuck_count2 = 0;
+
+    if (ok3 && last_val3 >= 0 && abs((int)d3 - last_val3) <= 1) stuck_count3++;
+    else stuck_count3 = 0;
+
+    last_val1 = ok1 ? d1 : -1;
+    last_val2 = ok2 ? d2 : -1;
+    last_val3 = ok3 ? d3 : -1;
+
+    int angle1 = mapScanIndexToAngle(idx, S1_START_ANGLE, S1_END_ANGLE);
+    int angle2 = mapScanIndexToAngle(idx, S2_START_ANGLE, S2_END_ANGLE);
+    int angle3 = mapScanIndexToAngle(idx, S3_START_ANGLE, S3_END_ANGLE);
+
+    Serial.print("Idx ");
+    Serial.print(idx);
+    Serial.print(" | A1=");
+    Serial.print(angle1);
+    Serial.print(" A2=");
+    Serial.print(angle2);
+    Serial.print(" A3=");
+    Serial.print(angle3);
+    Serial.print(" | S1=");
+    Serial.print(dist1[idx]);
+    Serial.print(" S2=");
+    Serial.print(dist2[idx]);
+    Serial.print(" S3=");
+    Serial.println(dist3[idx]);
+
+    if (stuck_count1 > STUCK_LIMIT ||
+        stuck_count2 > STUCK_LIMIT ||
+        stuck_count3 > STUCK_LIMIT) {
+      isStuck = true;
+
+      Serial.println("\n[Warning] Sensor stuck detected");
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Sensor Error!");
+      lcd.setCursor(0, 1);
+      lcd.print("Resetting...");
+
+      digitalWrite(LED_YELLOW_PIN, LOW);
+      digitalWrite(LED_RED_PIN, HIGH);
+      digitalWrite(LED_GREEN_PIN, LOW);
+      beepBuzzer(3);
+      break;
+    }
+  }
+
+  if (isStuck) {
+    resetSensors();
+    delay(200);
+  } else if (current_idx == SCAN_POINT_COUNT - 1) {
+    calculateAndDisplayShape();
+  }
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Resetting...");
+  Serial.println("Move servos back to start...");
+
+  for (int idx = current_idx; idx >= 0; idx--) {
+    moveServosToScanIndex(idx);
+    delay(50);
+  }
+
+  moveServosToStartPosition();
+  delay(800);
+
+  Serial.println("Ready for next cycle\n");
+}
+
+// ==========================================
+// 7) SETUP / LOOP
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  Wire.begin();
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+
+  pinMode(START_SWITCH_PIN, INPUT_PULLUP);
+  pinMode(LED_RED_PIN, OUTPUT);
+  pinMode(LED_GREEN_PIN, OUTPUT);
+  pinMode(LED_YELLOW_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  digitalWrite(LED_RED_PIN, HIGH); delay(200); digitalWrite(LED_RED_PIN, LOW);
+  digitalWrite(LED_GREEN_PIN, HIGH); delay(200); digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, HIGH); delay(200); digitalWrite(LED_YELLOW_PIN, LOW);
+
+  digitalWrite(LED_RED_PIN, HIGH);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Shape Scanner");
+  lcd.setCursor(0, 1);
+  lcd.print("Booting Up...");
+  Serial.println("=== Start Shape Scanner ===");
+
+  pinMode(SHT_LOX1, OUTPUT);
+  pinMode(SHT_LOX2, OUTPUT);
+  pinMode(SHT_LOX3, OUTPUT);
+
+  if (!initAllSensors()) {
+    Serial.println("Error: sensor init failed");
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Sensor Init Fail");
+    lcd.setCursor(0, 1);
+    lcd.print("Check Wiring");
+    while (1) {
+      digitalWrite(LED_RED_PIN, !digitalRead(LED_RED_PIN));
+      delay(300);
+    }
+  }
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+  ESP32PWM::allocateTimer(2);
+  ESP32PWM::allocateTimer(3);
+
+  servo1.setPeriodHertz(50);
+  servo2.setPeriodHertz(50);
+  servo3.setPeriodHertz(50);
+
+  servo1.attach(SERVO1_PIN, 500, 2400);
+  servo2.attach(SERVO2_PIN, 500, 2400);
+  servo3.attach(SERVO3_PIN, 500, 2400);
+
+  moveServosToStartPosition();
+  clearDistanceArrays();
+  delay(500);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("System Ready");
+  lcd.setCursor(0, 1);
+  lcd.print("Press Start Btn");
+  Serial.println("System ready");
+
+  digitalWrite(LED_RED_PIN, HIGH);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, LOW);
+
+  beepBuzzer(1);
+  delay(1000);
+}
+
+void loop() {
+  digitalWrite(LED_RED_PIN, HIGH);
+  digitalWrite(LED_GREEN_PIN, LOW);
+  digitalWrite(LED_YELLOW_PIN, LOW);
+
+  lcd.setCursor(0, 0);
+  lcd.print("System Ready    ");
+  lcd.setCursor(0, 1);
+  lcd.print("Press Start Btn ");
+
+  if (digitalRead(START_SWITCH_PIN) == LOW) {
+    delay(50);
+    if (digitalRead(START_SWITCH_PIN) == LOW) {
+      digitalWrite(LED_RED_PIN, LOW);
+      digitalWrite(LED_GREEN_PIN, LOW);
+      digitalWrite(LED_YELLOW_PIN, HIGH);
+
+      performScanCycle();
+
+      while (digitalRead(START_SWITCH_PIN) == LOW) {
+        delay(10);
+      }
+    }
+  }
+}
